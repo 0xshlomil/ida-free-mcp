@@ -15,7 +15,10 @@
 #include <name.hpp>
 #endif
 
+#include <chrono>
 #include <string>
+#include <thread>
+#include <vector>
 
 using namespace mcp;
 
@@ -206,137 +209,188 @@ static bool read_pseudocode_via_places(TWidget *w,
     return true;
 }
 
+// Number of milliseconds to keep polling for pseudocode after F5. The IDA Free
+// cloud decompiler is asynchronous and can take several seconds.
+static const int DECOMPILE_POLL_BUDGET_MS = 45000;
+static const int DECOMPILE_POLL_INTERVAL_MS = 100;
+
+// Phase 1 (main thread): validate, navigate, close stale tabs, trigger F5.
+// Returns either a final error result (has "ok") or a context object with
+// "start_ea" and "candidates" for the polling phase.
+static json decompile_prepare(const std::string& addr_str) {
+    ea_t ea = utils::parse_address(addr_str);
+    func_t* pfn = get_func(ea);
+    if (!pfn) {
+        return {
+            {"addr", addr_str}, {"ok", false},
+            {"error", "No function at " + utils::hex_str(ea)},
+        };
+    }
+
+    dbg("[MCP] decompile: function %s-%s\n",
+        utils::hex_str(pfn->start_ea).c_str(),
+        utils::hex_str(pfn->end_ea).c_str());
+
+    // Activate the disassembly view BEFORE F5. hx:GenPseudo decompiles the
+    // current address of the *focused* widget — if a Pseudocode widget is the
+    // active one (e.g. left over from a previous call), F5 just re-runs on ITS
+    // function and never refreshes to ours, which is the stale-output bug.
+    if (TWidget *dv = find_widget("IDA View-A"))
+        activate_widget(dv, true);
+
+    // Navigate only after the disassembly view has focus. A jump made
+    // while a pseudocode tab is active does not update IDA View-A.
+    if (!jumpto(pfn->start_ea))
+        throw std::runtime_error("Cannot navigate to the requested function");
+
+    // Close leftover Pseudocode widgets BEFORE triggering F5. With the
+    // asynchronous cloud decompiler (IDA Free / hexcx) the new output may
+    // not have landed in the widget yet when we first poll, and a stale
+    // widget still showing the *previous* function could be picked up —
+    // worse, if the previous function calls ours, its text contains our
+    // name at the call site. Once all pseudocode tabs are closed, any
+    // Pseudocode-* widget found afterwards holds freshly generated output.
+    // Trade-off: pseudocode tabs the user had open are closed too.
+    for (char c = 'A'; c <= 'Z'; c++) {
+        char buf[32];
+        qsnprintf(buf, sizeof(buf), "Pseudocode-%c", c);
+        if (TWidget *w = find_widget(buf))
+            close_widget(w, 0);
+    }
+
+    // Trigger F5 decompilation via GUI action
+    bool acted = process_ui_action("hx:GenPseudo");
+    dbg("[MCP] decompile: hx:GenPseudo = %d\n", acted);
+
+    if (!acted) {
+        return {
+            {"addr", utils::hex_str(pfn->start_ea)}, {"ok", false},
+            {"error", "Decompiler action failed (hx:GenPseudo)"},
+        };
+    }
+
+    // On IDA Pro, Method A (vdui_t/cfunc probe) validates by cfunc_t::entry_ea.
+    // IDA Free's cloud decompiler (hexcx) does NOT populate cfunc_t/vdui_t, so
+    // there we must read the widget text (Method B) and validate that it belongs
+    // to our function. Validate the *declaration line only* (issue #6): checking
+    // for the name anywhere in the text also matches a stale widget of a caller,
+    // because the call site contains the callee's name. The pseudocode may show
+    // the raw name or a demangled name, so match against both.
+    qstring fname;
+    get_func_name(&fname, pfn->start_ea);
+
+    json candidates = json::array();
+    if (!fname.empty()) candidates.push_back(fname.c_str());
+
+    // Demangled short form, with any argument list stripped
+    // ("Foo::bar(int)" -> "Foo::bar"), so mangled functions match too.
+    qstring dname;
+    get_short_name(&dname, pfn->start_ea);
+    std::string demangled = utils::trim(dname.c_str());
+    {
+        size_t paren = demangled.find('(');
+        if (paren != std::string::npos && paren > 0)
+            demangled = utils::trim(demangled.substr(0, paren));
+    }
+    if (!demangled.empty() &&
+        (candidates.empty() || candidates[0].get<std::string>() != demangled))
+        candidates.push_back(demangled);
+
+    return {
+        {"start_ea", (uint64_t)pfn->start_ea},
+        {"candidates", candidates},
+    };
+}
+
+// Phase 2 (main thread, one attempt): look for a Pseudocode-* widget showing
+// the requested function and read it. Returns the success result, or null if
+// the pseudocode is not available yet.
+static json decompile_try_read(ea_t start_ea,
+                               const std::vector<std::string>& candidates) {
+    for (char c = 'A'; c <= 'Z'; c++) {
+        char buf[32];
+        qsnprintf(buf, sizeof(buf), "Pseudocode-%c", c);
+        TWidget *w = find_widget(buf);
+        if (!w) continue;
+
+        // Method A: cfunc probe (IDA Pro — self-validates entry_ea).
+        std::string pseudocode;
+        int line_count = 0;
+        if (read_pseudocode_via_vdui(w, start_ea, pseudocode, line_count)) {
+            return {
+                {"addr", utils::hex_str(start_ea)},
+                {"pseudocode", pseudocode}, {"lines", line_count}, {"ok", true},
+            };
+        }
+
+        // Method B: text iteration (IDA Free). Accept only if the
+        // declaration line of the text declares this function, so a
+        // stale widget (e.g. showing a caller of this function) is
+        // skipped and the poll loop waits for fresh output.
+        std::string t;
+        int tl = 0;
+        if (read_pseudocode_via_places(w, t, tl)) {
+            std::string decl = utils::pseudocode_decl_line(t);
+            for (const std::string& cand : candidates) {
+                if (utils::line_declares_function(decl, cand)) {
+                    return {
+                        {"addr", utils::hex_str(start_ea)},
+                        {"pseudocode", t}, {"lines", tl}, {"ok", true},
+                    };
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+// Runs on the HTTP worker thread, NOT the IDA main thread (issue #10).
+// IDA Free's cloud decompiler delivers its result asynchronously through the
+// main thread's event loop. Polling (and sleeping) inside a single main-thread
+// request starves that loop, so the pseudocode widget is never populated.
+// Instead each IDA interaction is a short main-thread request, and the waiting
+// between attempts happens here, leaving the main thread free.
 static json tool_decompile(const json& params) {
     std::string addr_str = params.value("addr", "");
 
     try {
-        ea_t ea = utils::parse_address(addr_str);
-        func_t* pfn = get_func(ea);
-        if (!pfn) {
-            return {
-                {"addr", addr_str}, {"ok", false},
-                {"error", "No function at " + utils::hex_str(ea)},
-            };
-        }
-
-        dbg("[MCP] decompile: function %s-%s\n",
-            utils::hex_str(pfn->start_ea).c_str(),
-            utils::hex_str(pfn->end_ea).c_str());
-
-        // Activate the disassembly view BEFORE F5. hx:GenPseudo decompiles the
-        // current address of the *focused* widget — if a Pseudocode widget is the
-        // active one (e.g. left over from a previous call), F5 just re-runs on ITS
-        // function and never refreshes to ours, which is the stale-output bug.
-        if (TWidget *dv = find_widget("IDA View-A"))
-            activate_widget(dv, true);
-
-        // Navigate only after the disassembly view has focus. A jump made
-        // while a pseudocode tab is active does not update IDA View-A.
-        if (!jumpto(pfn->start_ea))
-            throw std::runtime_error("Cannot navigate to the requested function");
-
-        // Close leftover Pseudocode widgets BEFORE triggering F5. With the
-        // asynchronous cloud decompiler (IDA Free / hexcx) the new output may
-        // not have landed in the widget yet when we first poll, and a stale
-        // widget still showing the *previous* function could be picked up —
-        // worse, if the previous function calls ours, its text contains our
-        // name at the call site. Once all pseudocode tabs are closed, any
-        // Pseudocode-* widget found afterwards holds freshly generated output.
-        // Trade-off: pseudocode tabs the user had open are closed too.
-        for (char c = 'A'; c <= 'Z'; c++) {
-            char buf[32];
-            qsnprintf(buf, sizeof(buf), "Pseudocode-%c", c);
-            if (TWidget *w = find_widget(buf))
-                close_widget(w, 0);
-        }
-
-        // Step 2: Trigger F5 decompilation via GUI action
-        bool acted = process_ui_action("hx:GenPseudo");
-        dbg("[MCP] decompile: hx:GenPseudo = %d\n", acted);
-
-        if (!acted) {
-            return {
-                {"addr", utils::hex_str(pfn->start_ea)}, {"ok", false},
-                {"error", "Decompiler action failed (hx:GenPseudo)"},
-            };
-        }
-
-        // Steps 3+4: Find the pseudocode widget showing THIS function and read it.
-        //
-        // On IDA Pro, Method A (vdui_t/cfunc probe) validates by cfunc_t::entry_ea.
-        // IDA Free's cloud decompiler (hexcx) does NOT populate cfunc_t/vdui_t, so
-        // there we must read the widget text (Method B) and validate that it belongs
-        // to our function. Validate the *declaration line only* (issue #6): checking
-        // for the name anywhere in the text also matches a stale widget of a caller,
-        // because the call site contains the callee's name. The pseudocode may show
-        // the raw name or a demangled name, so match against both. The cloud
-        // decompile is asynchronous, so we retry briefly to let the freshly
-        // generated pseudocode land in the widget.
-        qstring fname;
-        get_func_name(&fname, pfn->start_ea);
-
-        std::vector<std::string> candidates;
-        if (!fname.empty()) candidates.push_back(fname.c_str());
-
-        // Demangled short form, with any argument list stripped
-        // ("Foo::bar(int)" -> "Foo::bar"), so mangled functions match too.
-        qstring dname;
-        get_short_name(&dname, pfn->start_ea);
-        std::string demangled = utils::trim(dname.c_str());
-        {
-            size_t paren = demangled.find('(');
-            if (paren != std::string::npos && paren > 0)
-                demangled = utils::trim(demangled.substr(0, paren));
-        }
-        if (!demangled.empty() &&
-            (candidates.empty() || candidates[0] != demangled))
-            candidates.push_back(demangled);
-
-        for (int attempt = 0; attempt < 40; attempt++) {
-            for (char c = 'A'; c <= 'Z'; c++) {
-                char buf[32];
-                qsnprintf(buf, sizeof(buf), "Pseudocode-%c", c);
-                TWidget *w = find_widget(buf);
-                if (!w) continue;
-
-                // Method A: cfunc probe (IDA Pro — self-validates entry_ea).
-                std::string pseudocode;
-                int line_count = 0;
-                if (read_pseudocode_via_vdui(w, pfn->start_ea, pseudocode, line_count)) {
+        json ctx = idasync::execute_on_main_thread(
+            [&addr_str]() -> json {
+                try {
+                    return decompile_prepare(addr_str);
+                } catch (const std::exception& e) {
                     return {
-                        {"addr", utils::hex_str(pfn->start_ea)},
-                        {"pseudocode", pseudocode}, {"lines", line_count}, {"ok", true},
+                        {"addr", addr_str}, {"ok", false},
+                        {"error", std::string("Exception: ") + e.what()},
                     };
                 }
+            });
+        if (ctx.contains("ok")) return ctx;
 
-                // Method B: text iteration (IDA Free). Accept only if the
-                // declaration line of the text declares this function, so a
-                // stale widget (e.g. showing a caller of this function) is
-                // skipped and the retry loop waits for fresh output.
-                std::string t;
-                int tl = 0;
-                if (read_pseudocode_via_places(w, t, tl)) {
-                    std::string decl = utils::pseudocode_decl_line(t);
-                    bool declares = false;
-                    for (const std::string& cand : candidates) {
-                        if (utils::line_declares_function(decl, cand)) {
-                            declares = true;
-                            break;
-                        }
-                    }
-                    if (declares) {
-                        return {
-                            {"addr", utils::hex_str(pfn->start_ea)},
-                            {"pseudocode", t}, {"lines", tl}, {"ok", true},
-                        };
-                    }
-                }
+        const ea_t start_ea = (ea_t)ctx["start_ea"].get<uint64_t>();
+        const std::vector<std::string> candidates =
+            ctx["candidates"].get<std::vector<std::string>>();
+
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(DECOMPILE_POLL_BUDGET_MS);
+        int attempts = 0;
+        while (true) {
+            attempts++;
+            json r = idasync::execute_on_main_thread(
+                [start_ea, &candidates]() -> json {
+                    return decompile_try_read(start_ea, candidates);
+                });
+            if (!r.is_null()) {
+                dbg("[MCP] decompile: pseudocode ready after %d attempts\n", attempts);
+                return r;
             }
-            qsleep(50); // let the async cloud decompile populate the widget, then retry
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(DECOMPILE_POLL_INTERVAL_MS));
         }
 
         return {
-            {"addr", utils::hex_str(pfn->start_ea)}, {"ok", false},
+            {"addr", utils::hex_str(start_ea)}, {"ok", false},
             {"error", "No pseudocode widget for this function after decompilation"},
         };
 
@@ -377,7 +431,9 @@ void register_decompiler_tools(McpProtocol& mcp) {
          SchemaBuilder()
              .string_prop("addr", "Function address (hex or decimal)")
              .build()},
-        ida_sync_tool(tool_decompile, 60.0)
+        // Not wrapped in ida_sync_tool: the handler schedules its own
+        // main-thread work so it can wait without blocking IDA (issue #10).
+        tool_decompile
     );
 #endif
 }
