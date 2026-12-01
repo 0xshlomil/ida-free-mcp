@@ -60,7 +60,7 @@ Multiple IDA sessions can run MCP simultaneously — the port auto-increments if
 build.bat
 ```
 
-Both scripts build tests, run them, build the plugin, and install it. Set `IDASDK` to override the SDK path (default: `idasdk/src` submodule).
+Both scripts build tests, run them, build the plugin, and install it. Set `IDASDK` to override the SDK path (default: `idasdk/src` submodule) and `IDA_PLUGINS_DIR` to override the install directory (`build.sh` default: `~/ida-free-9.4/plugins`).
 
 ### Manual build
 

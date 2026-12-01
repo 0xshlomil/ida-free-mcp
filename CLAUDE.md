@@ -19,14 +19,15 @@ cmake --build build/tests -j$(nproc)
 cd build/tests && ctest --output-on-failure
 
 # Build plugin (requires IDA SDK path)
-cmake -S . -B build/plugin -DBUILD_PLUGIN=ON -DBUILD_TESTS=OFF -DIDASDK=../idasdk/src
+git submodule update --init idasdk
+cmake -S . -B build/plugin -DBUILD_PLUGIN=ON -DBUILD_TESTS=OFF -DIDASDK=$PWD/idasdk/src   # absolute path: a relative one breaks CMake re-configure
 cmake --build build/plugin -j$(nproc)
 
 # Install plugin to IDA
-cp build/plugin/ida_mcp.so ~/ida-free-9.3/plugins/
+cp build/plugin/ida_mcp.so ~/ida-free-9.4/plugins/
 ```
 
-The convenience script `build.sh` wraps these steps.
+The convenience script `build.sh` wraps these steps (override with `IDASDK` and `IDA_PLUGINS_DIR`).
 
 ## Architecture
 
