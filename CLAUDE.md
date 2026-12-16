@@ -62,6 +62,7 @@ JSON-RPC 2.0 (jsonrpc.h)  →  MCP Protocol (mcp.h)  →  HTTP Server (server.h)
 
 ## Environment Variables
 
+- `IDA_MCP_HOST`: Bind address for the HTTP server (default `127.0.0.1`). Set `0.0.0.0` to accept remote connections (e.g. from a VM host); the server has no authentication.
 - `IDA_MCP_PORT`: Base port for the HTTP server (default `13337`). If the port is in use, the server tries up to 10 successive ports.
 - `IDA_MCP_TOOL_TIMEOUT_SEC`: Tool execution timeout (default varies)
 - `IDA_MCP_URL`: Download base URL (default `http://127.0.0.1:<actual_port>`)
